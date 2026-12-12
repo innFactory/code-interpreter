@@ -30,11 +30,12 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   CopyOnWriteCloneUnavailableError,
   NativeSrtWorkspaceCommandSandbox,
+  oomScoredSpawn,
 } from './native-sandbox.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { browserSetupAttemptPath, browserSetupProtectedPaths } from './browser-setup.js';
 import { WorkspaceToolError } from './workspace.js';
-import { isWorkspaceToolResult } from './protocol.js';
+import { isMeasuredWorkspaceToolResult, isWorkspaceCommandResources } from './protocol.js';
 import {
   GITHUB_ALLOWED_DOMAINS,
   gitHubCommandCredentialEnvironment,
@@ -49,6 +50,75 @@ const request = {
   timeoutMs: 1_000,
   maxOutputBytes: 64,
 };
+
+test('Linux dispatch runs an oversized SRT launcher with its working directory and Unicode intact', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'byom-launch-args-')));
+  const identity = await stat(root, { bigint: true });
+  const { manager } = fakeManager();
+  const script = '#'.padEnd(16_383, 'x') + '🚀'.repeat(34_000) +
+    '\nset -eu\ntest "$#" -eq 0\ntest "$0" = /bin/bash\nprintf "%s\\n" "🚀"\npwd';
+  assert.ok(Buffer.byteLength(script) > 128 * 1024);
+  manager.wrapWithSandboxArgv = async () => ({
+    argv: ['/bin/bash', '-c', script],
+    env: { PATH: process.env.PATH },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    workspaceIdentity: { path: root, dev: String(identity.dev), ino: String(identity.ino) },
+    manager,
+  });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(root, { recursive: true });
+  });
+  const result = await sandbox.execute({ ...request, maxOutputBytes: 1024 });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout, `🚀\n${root}\n`);
+});
+
+test('a command spawns above its executor on the OOM score, and the executor keeps its own', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const own = Number(await readFile('/proc/self/oom_score_adj', 'utf8'));
+  const score = Math.min(1000, own + 100);
+  const child = oomScoredSpawn(score)('/bin/cat', ['/proc/self/oom_score_adj'], {});
+  child.stdin.end();
+  let output = '';
+  child.stdout.on('data', (chunk: Buffer) => { output += chunk; });
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  assert.equal(Number(await readFile('/proc/self/oom_score_adj', 'utf8')), own);
+  await closed;
+  assert.equal(Number(output), score);
+});
+
+test('a command the kernel kills returns an ordinary signalled result, not an aborted execution', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'byom-killed-command-')));
+  const identity = await stat(root, { bigint: true });
+  const { manager } = fakeManager();
+  // The OOM killer delivers SIGKILL to the command, never to the sandbox's own controller.
+  manager.wrapWithSandboxArgv = async () => ({
+    argv: ['/bin/bash', '-c', 'printf partial; kill -KILL $$'],
+    env: { PATH: process.env.PATH },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    workspaceIdentity: { path: root, dev: String(identity.dev), ino: String(identity.ino) },
+    manager,
+  });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(root, { recursive: true });
+  });
+  const result = await sandbox.execute({ ...request, maxOutputBytes: 1024 });
+  assert.equal(result.exitCode, null);
+  assert.equal(result.signal, 'SIGKILL');
+  assert.equal(result.timedOut, false);
+  assert.equal(result.stdout, 'partial');
+});
 
 function fakeManager(
   options: {
@@ -1419,24 +1489,23 @@ test('executes in the canonical workspace and bounds aggregate output', async t 
   });
 
   assert.equal(sandbox.mutationFailuresAreAtomic, true);
-  assert.deepEqual(
-    await sandbox.execute({
-      ...request,
-      command: "printf '1234567890'; printf 'abcdefghij' >&2",
-      cwd: 'src',
-      maxOutputBytes: 12,
-    }),
-    {
-      protocolVersion: 1,
-      operation: 'execute_command',
-      workspaceId: 'primary',
-      exitCode: 0,
-      stdout: '123890',
-      stderr: 'abchij',
-      truncated: true,
-      timedOut: false,
-    },
-  );
+  const { resources, ...result } = await sandbox.execute({
+    ...request,
+    command: "printf '1234567890'; printf 'abcdefghij' >&2",
+    cwd: 'src',
+    maxOutputBytes: 12,
+  });
+  assert.deepEqual(result, {
+    protocolVersion: 1,
+    operation: 'execute_command',
+    workspaceId: 'primary',
+    exitCode: 0,
+    stdout: '123890',
+    stderr: 'abchij',
+    truncated: true,
+    timedOut: false,
+  });
+  assert.equal(isWorkspaceCommandResources(resources), true);
 });
 
 test('retains real command summaries on both streams under the legacy combined budget', async t => {
@@ -1463,7 +1532,7 @@ test('retains real command summaries on both streams under the legacy combined b
     assert.ok(result.stderr.endsWith('\nlate stderr summary\n'));
     assert.ok(result.stdout.includes('bytes omitted'));
     assert.ok(result.stderr.includes('bytes omitted'));
-    assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+    assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
 });
 
 test('partly filled command buffers retain final summaries regardless of stream order', async t => {
@@ -1488,7 +1557,7 @@ test('partly filled command buffers retain final summaries regardless of stream 
         assert.ok(result[stream].endsWith(summary));
         assert.equal(result.truncated, true);
         assert.equal(result.exitCode, 0);
-        assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+        assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
     }
 });
 
@@ -1509,7 +1578,7 @@ test('quiet malformed command output is retained beside a noisy stream', async t
         assert.equal(result[stream], '\ufffd\ufffd');
         assert.equal(result.truncated, true);
         assert.equal(result.exitCode, 0);
-        assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+        assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
     }
 });
 
@@ -1536,7 +1605,7 @@ test('sandbox annotations survive full stdout and remain bounded when stderr is 
                 '<sandbox_violations>\ndenied write\n</sandbox_violations>'
             )
         );
-        assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+        assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
         assert.equal(result.truncated, true);
     }
     fake.manager.annotateStderrWithSandboxFailures = () => {
@@ -1573,7 +1642,7 @@ test('timeout settlement keeps late diagnostics, signal, and truncation without 
     assert.equal(result.truncated, true);
     assert.equal(result.exitCode, null);
     assert.equal(result.signal, 'SIGKILL');
-    assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+    assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
 });
 
 test('rejects an escaping or unavailable command working directory', async t => {
